@@ -5,6 +5,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallProbeRenderCapacityTest {
+    @Test fun startupKeepsTrackRunningOnlyUntilFirstNativePrefix() {
+        val output = CallProbeAudio.StartupOutput(probe = false, startThreshold = 160)
+        assertEquals(160, output.silence(0, 0))
+        assertEquals(160, output.silence(160, 0))
+        assertEquals(80, output.silence(400, 0))
+        assertEquals(0, output.silence(480, 0))
+        assertEquals(0, output.silence(640, 0))
+        assertEquals(160, output.silence(320, 0))
+        assertEquals(0, output.silence(360, 1))
+        assertEquals(0, output.silence(0, 0)) // A later stall is not startup.
+        assertEquals(0, CallProbeAudio.StartupOutput(probe = true, startThreshold = 160).silence(0, 0))
+    }
+
+    @Test fun startupDoesNotFeedSilenceToATrackThatMayNeverReachItsStartThreshold() {
+        for (threshold in listOf(-1, 0, 481, 640)) {
+            assertEquals(0, CallProbeAudio.StartupOutput(false, threshold).silence(0, 0))
+        }
+        assertEquals(160, CallProbeAudio.StartupOutput(false, 480).silence(320, 0))
+    }
+
     private data class Write(val offset: Int, val requested: Int, val accepted: Int)
 
     // Controlled head and scripted nonblocking writes isolate capacity/PCM ownership.

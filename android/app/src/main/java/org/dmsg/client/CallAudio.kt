@@ -59,6 +59,22 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
             "tx_soft_deadline_packets", "stop_ms", "native_stop_ms", "source_route_gap_samples")
     }
 
+    /** Local sink only. Until the first native prefix, a playing but empty track
+     * can enter standby and disturb the duplex capture clock on reactivation.
+     * Always ask native first. Leave one batch free and never pad a media gap. */
+    internal class StartupOutput(probe: Boolean, startThreshold: Int) {
+        // Pre-31 tracks have no readable start threshold. A partially filled
+        // track waiting for more than this target must not trip the HW watchdog.
+        private val target = QUEUE_BOUND_SAMPLES - BATCH_SAMPLES
+        private var waiting = !probe && startThreshold in 1..target
+
+        fun silence(depth: Long, pulled: Int): Int {
+            if (pulled > 0) waiting = false
+            if (!waiting) return 0
+            return (target - depth).coerceIn(0L, BATCH_SAMPLES.toLong()).toInt()
+        }
+    }
+
     /** Optional, all-or-null copy of one native capture; never a media validation failure.
      * Observed age is only a lower bound: publication freshness and app/native clock mapping
      * remain unknown. Android's JSON parser rounds u64 values above signed Long into Double;
@@ -534,7 +550,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
         val outputRouteRestored: Boolean = true, val trackPerformanceMode: Int = -1,
         val lastSlowWriteDiagnostic: SlowWriteDiagnostic? = null,
         val captureClockStep: CaptureClockStep? = null,
-        val unqualifiedStartupBatches: Long = 0
+        val unqualifiedStartupBatches: Long = 0, val startupSilenceSamples: Long = 0
     ) {
         fun json() = JSONObject().put("phase", phase).put("failure", failure ?: JSONObject.NULL)
             .put("stop_reason", stopReason ?: JSONObject.NULL).put("path", if (dns) "dns_fixture" else "local_memory_pair")
@@ -544,6 +560,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
             .put("effects_open", effectsOpen)
             .put("native_handle_active", activeHandle != 0L)
             .put("captured_samples", capturedSamples).put("submitted_samples", submittedSamples)
+            .put("startup_silence_samples", startupSilenceSamples)
             .put("hardware_frames", hardwareFrames).put("queued_samples", queueSamples)
             .put("max_queued_samples", maxQueueSamples).put("queue_bound_samples", QUEUE_BOUND_SAMPLES)
             .put("rejected_capture_batches", rejectedCaptureBatches)
@@ -583,6 +600,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
     private val trackOpen = AtomicBoolean(false)
     private val captured = AtomicLong(0)
     private val submitted = AtomicLong(0)
+    private val startupSilence = AtomicLong(0)
     private val rendered = AtomicLong(0)
     private val queued = AtomicLong(0)
     private val maxQueued = AtomicLong(0)
@@ -669,7 +687,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
         previousMode, communicationMode, restoredMode, aecState, nsState, playbackRate.get(), requestedRate.get(), underruns,
         captureClock.get(), playbackClock.get(), headClock.get(), nativeStats.get(), stopResult.get(), playbackCompensation.get(),
         renderLoopRecorder.latest, outputMuted, outputRouteRestored, trackPerformanceMode, slowWriteProbe?.latest,
-        captureClockStep.get(), unqualifiedStartupBatches.get())
+        captureClockStep.get(), unqualifiedStartupBatches.get(), startupSilence.get())
 
     private class ProbeFailure(val diagnostic: String) : RuntimeException()
     private fun check(condition: Boolean, diagnostic: String) { if (!condition) throw ProbeFailure(diagnostic) }
@@ -1147,6 +1165,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
         var valid = 0; var offset = 0
         var wrap = 0L; var previousHead = 0L
         var nextTimestamp = 0L
+        val startup = StartupOutput(platform.probeMode, startThreshold)
         val compensation = CallPlaybackClock()
         var routeGeneration = hardwareGeneration.get()
         val metadataCache = RenderMetadataCache()
@@ -1261,6 +1280,7 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
                         cycleCompleted = true
                         continue
                     }
+                    var silence = 0
                     if (valid == offset) {
                         val requested = freshPullLimit(depth)
                         freshRequest = requested
@@ -1269,7 +1289,9 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
                         pullNs = System.nanoTime() - pullStart
                         pullValid = valid
                         check(valid in 0..requested, "native_pull_invalid")
-                        if (valid == 0) {
+                        silence = startup.silence(depth, valid)
+                        if (silence > 0) pcm.fill(0, 0, silence)
+                        if (valid == 0 && silence == 0) {
                             parkReason = RenderParkReason.EMPTY_PULL
                             val parkStart = System.nanoTime()
                             LockSupport.parkNanos(2_000_000)
@@ -1278,10 +1300,10 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
                             continue
                         }
                     }
-                    writeRequested = valid - offset
+                    writeRequested = if (silence > 0) silence else valid - offset
                     writeProbe?.beforeWrite()
                     val writeStart = System.nanoTime()
-                    val count = track.write(pcm, offset, valid - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    val count = track.write(pcm, offset, writeRequested, AudioTrack.WRITE_NON_BLOCKING)
                     writeNs = System.nanoTime() - writeStart
                     writeProbe?.afterWrite(writeNs, writeRequested, count)
                     writeAccepted = count
@@ -1292,7 +1314,10 @@ class CallAudio internal constructor(context: Context, private val port: CallAud
                         if (sample >= 32767) clipped++
                     }
                     renderPeak.accumulateAndGet(peak, ::max); renderClipped.addAndGet(clipped)
-                    offset += count; submitted.addAndGet(count.toLong())
+                    // A partial silence write owns no remainder. Recheck native on
+                    // the very next turn. Physical queue depth includes every write.
+                    if (silence > 0) startupSilence.addAndGet(count.toLong()) else offset += count
+                    submitted.addAndGet(count.toLong())
                     val afterWriteDepth = submitted.get() - hardware
                     queued.set(afterWriteDepth); maxQueued.accumulateAndGet(afterWriteDepth, ::max)
                     if (count == 0) {
